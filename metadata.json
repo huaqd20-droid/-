@@ -1,0 +1,11 @@
+{
+  "name": "Remix 情侣双人连麦看剧与智能陪伴",
+  "description": "1v1 WebRTC 实时音视频通话、屏幕共享画中画、混音同步与 Gemini 驱动的情感分析、话题互动与内容推荐",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
