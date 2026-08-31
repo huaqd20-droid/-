@@ -9,6 +9,7 @@ import { ContentRecommendationModal } from "./components/ContentRecommendationMo
 import { CoupleTopicsModal } from "./components/CoupleTopicsModal";
 import { SessionSummaryModal } from "./components/SessionSummaryModal";
 import { MiniProgramGuideModal } from "./components/MiniProgramGuideModal";
+import { ScreenShareOptionsModal } from "./components/ScreenShareOptionsModal";
 import {
   UserRole,
   StreamMetadata,
@@ -18,11 +19,12 @@ import {
   AudioVolumes,
   EmotionAnalysisResult,
   ContentRecommendation,
+  Participant,
 } from "./types";
 import { AudioMixer } from "./utils/audioMixer";
 import { SpeechSubtitleEngine } from "./utils/speech";
 import { WebRTCManager } from "./utils/webrtc";
-import { createVirtualCameraStream } from "./utils/virtualStream";
+import { createVirtualCameraStream, createRomanticCinemaStream } from "./utils/virtualStream";
 import confetti from "canvas-confetti";
 
 export default function App() {
@@ -38,6 +40,7 @@ export default function App() {
   const [sessionSeconds, setSessionSeconds] = useState(0);
 
   // Partner & WebRTC Connection States
+  const [partnerParticipant, setPartnerParticipant] = useState<Participant | null>(null);
   const [isPartnerOnline, setIsPartnerOnline] = useState(false);
   const [connectionState, setConnectionState] = useState("new");
 
@@ -83,6 +86,8 @@ export default function App() {
   const [isAITopicsOpen, setIsAITopicsOpen] = useState(false);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
   const [isMiniProgramGuideOpen, setIsMiniProgramGuideOpen] = useState(false);
+  const [isScreenShareOptionsOpen, setIsScreenShareOptionsOpen] = useState(false);
+  const [screenShareError, setScreenShareError] = useState<string | null>(null);
 
   const webrtcManagerRef = useRef<WebRTCManager | null>(null);
 
@@ -170,38 +175,52 @@ export default function App() {
     }
     setLocalCameraStream(camStream);
 
-    // Initialize WebRTC Manager
+    const initialMixedAudio = camStream ? mixer.setupLocalMixer(camStream, null) : null;
+
+    // Initialize WebRTC Manager with initial tracks so offer/answer is complete from the start
     const rtcManager = new WebRTCManager({
       roomId: params.roomId,
       role: params.role,
       nickname: params.nickname,
       avatar: params.avatar,
+      initialCameraStream: camStream,
+      initialMixedAudioTrack: initialMixedAudio,
       onRemoteStream: (stream, type) => {
         console.log("Received remote stream of type:", type);
         if (type === "screen") {
-          setRemoteScreenStream(stream);
+          if (stream && stream.getVideoTracks().length > 0) {
+            setRemoteScreenStream(stream);
+          } else {
+            setRemoteScreenStream(null);
+          }
         } else {
-          setRemoteCameraStream(stream);
+          if (stream && stream.getVideoTracks().length > 0) {
+            setRemoteCameraStream(stream);
+          }
+          if (stream && stream.getAudioTracks().length > 0) {
+            mixer.setupRemoteAudio(stream);
+          }
         }
-        mixer.setupRemoteAudio(stream);
       },
       onStreamMetaUpdate: (meta) => {
         setStreamMeta(meta);
       },
       onPeerJoined: (participant) => {
+        setPartnerParticipant(participant);
         setIsPartnerOnline(true);
         setMessages((prev) => [
           ...prev,
           {
-            id: "sys-" + Date.now(),
+            id: "sys-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
             sender: "系统",
-            text: `💕 你的专属伴侣 ${participant.nickname} 已同频上线！`,
+            text: `💕 你的专属伴侣 ${participant.nickname} (${participant.avatar}) 已同频上线！`,
             time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
             type: "system",
           },
         ]);
       },
       onPeerLeft: () => {
+        setPartnerParticipant(null);
         setIsPartnerOnline(false);
         setRemoteCameraStream(null);
         setRemoteScreenStream(null);
@@ -249,14 +268,6 @@ export default function App() {
     });
 
     rtcManager.initSocket();
-    if (camStream) {
-      rtcManager.setLocalCamera(camStream);
-      const mixedTrack = mixer.setupLocalMixer(camStream, null);
-      if (mixedTrack) {
-        rtcManager.setMixedAudioTrack(mixedTrack);
-      }
-    }
-
     webrtcManagerRef.current = rtcManager;
 
     // If simulation mode, set simulated partner with live virtual camera
@@ -272,7 +283,7 @@ export default function App() {
         setMessages((prev) => [
           ...prev,
           {
-            id: "sys-sim",
+            id: "sys-sim-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
             sender: "系统",
             text: "✨ 模拟伴侣接入成功！1v1 双人视讯机位已就绪，已就绪屏幕共享、画中画、混音与 Gemini 交互体验 💕",
             time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
@@ -298,32 +309,148 @@ export default function App() {
         webrtcManagerRef.current?.setMixedAudioTrack(track);
       }
     } else {
+      const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
+        navigator.userAgent
+      );
+
+      // On mobile or if getDisplayMedia is missing, directly open the options modal
+      if (isMobile || !navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        setScreenShareError(
+          isMobile
+            ? "手机系统安全机制限制了整机录屏，推荐选择【本地视频文件】播放或在电脑端打开屏幕共享。"
+            : "当前浏览器环境暂未开放原生屏幕采集接口，请选择独立窗口、本地视频或浪漫放映厅体验。"
+        );
+        setIsScreenShareOptionsOpen(true);
+        return;
+      }
+
+      await handleStartNativeScreenShare();
+    }
+  };
+
+  // Start Native OS / Browser Screen Share
+  const handleStartNativeScreenShare = async () => {
+    setScreenShareError(null);
+    let stream: MediaStream | null = null;
+
+    try {
+      // 1. Try with audio
       try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({
+        stream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
           audio: true, // Captures system/video audio in Chrome/Edge
         });
+      } catch (err: any) {
+        // Fallback without audio constraint if audio caused rejection
+        console.warn("getDisplayMedia with audio failed, retrying video only:", err);
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+        });
+      }
 
-        setLocalScreenStream(stream);
-        webrtcManagerRef.current?.setLocalScreen(stream);
+      if (!stream) return;
 
-        // Mix screen system audio with mic
-        if (audioMixer && localCameraStream) {
-          const mixedTrack = audioMixer.setupLocalMixer(localCameraStream, stream);
-          if (mixedTrack) {
-            webrtcManagerRef.current?.setMixedAudioTrack(mixedTrack);
-          }
+      setLocalScreenStream(stream);
+      webrtcManagerRef.current?.setLocalScreen(stream);
+
+      // Mix screen system audio with mic
+      if (audioMixer && localCameraStream) {
+        const mixedTrack = audioMixer.setupLocalMixer(localCameraStream, stream);
+        if (mixedTrack) {
+          webrtcManagerRef.current?.setMixedAudioTrack(mixedTrack);
         }
+      }
 
-        // Auto handle user clicking browser "Stop Sharing" floating bar
-        stream.getVideoTracks()[0].onended = () => {
-          setLocalScreenStream(null);
-          webrtcManagerRef.current?.setLocalScreen(null);
-        };
-      } catch (err) {
-        console.warn("Screen share cancelled or failed:", err);
+      // Auto handle user clicking browser "Stop Sharing" floating bar
+      stream.getVideoTracks()[0].onended = () => {
+        setLocalScreenStream(null);
+        webrtcManagerRef.current?.setLocalScreen(null);
+      };
+    } catch (err: any) {
+      console.warn("Screen share cancelled or failed:", err);
+      // If permission denied or iframe blocked, give clear modal options
+      if (
+        err?.name === "NotAllowedError" ||
+        err?.name === "SecurityError" ||
+        err?.name === "InvalidStateError"
+      ) {
+        const isIframe = window.self !== window.top;
+        setScreenShareError(
+          isIframe
+            ? "当前内嵌预览画框权限受限，推荐点击【新窗口独立打开网页】或【选择本地视频文件】开启双人放映厅。"
+            : "屏幕共享权限已被取消或拒绝。你可以随时重新发起，或选择播放本地视频/浪漫放映厅。"
+        );
+        setIsScreenShareOptionsOpen(true);
       }
     }
+  };
+
+  // Start Local Video File Stream (Works in all browsers & mobile)
+  const handleSelectLocalVideo = (file: File) => {
+    try {
+      const videoUrl = URL.createObjectURL(file);
+      const videoElem = document.createElement("video");
+      videoElem.src = videoUrl;
+      videoElem.loop = true;
+      videoElem.muted = true; // start muted for autoplay policy
+      videoElem.crossOrigin = "anonymous";
+      videoElem.playsInline = true;
+
+      videoElem.onloadedmetadata = async () => {
+        try {
+          await videoElem.play();
+          let stream: MediaStream | null = null;
+          if ((videoElem as any).captureStream) {
+            stream = (videoElem as any).captureStream(30);
+          } else if ((videoElem as any).mozCaptureStream) {
+            stream = (videoElem as any).mozCaptureStream(30);
+          }
+
+          if (stream) {
+            setLocalScreenStream(stream);
+            webrtcManagerRef.current?.setLocalScreen(stream);
+
+            if (audioMixer && localCameraStream) {
+              const mixedTrack = audioMixer.setupLocalMixer(localCameraStream, stream);
+              if (mixedTrack) {
+                webrtcManagerRef.current?.setMixedAudioTrack(mixedTrack);
+              }
+            }
+
+            stream.getVideoTracks()[0].onended = () => {
+              setLocalScreenStream(null);
+              webrtcManagerRef.current?.setLocalScreen(null);
+              videoElem.pause();
+              URL.revokeObjectURL(videoUrl);
+            };
+          }
+        } catch (e) {
+          console.error("Local video stream capture failed:", e);
+        }
+      };
+    } catch (err) {
+      console.error("Failed to load local video file:", err);
+    }
+  };
+
+  // Start Demo Romantic Cinema Stream
+  const handleStartDemoCinemaStream = () => {
+    const demo = createRomanticCinemaStream();
+    setLocalScreenStream(demo.stream);
+    webrtcManagerRef.current?.setLocalScreen(demo.stream);
+
+    if (audioMixer && localCameraStream) {
+      const mixedTrack = audioMixer.setupLocalMixer(localCameraStream, demo.stream);
+      if (mixedTrack) {
+        webrtcManagerRef.current?.setMixedAudioTrack(mixedTrack);
+      }
+    }
+
+    demo.stream.getVideoTracks()[0].onended = () => {
+      setLocalScreenStream(null);
+      webrtcManagerRef.current?.setLocalScreen(null);
+      demo.stop();
+    };
   };
 
   // Restart / Re-acquire Camera (prevents black screen on tab switch or permissions drop)
@@ -440,7 +567,7 @@ export default function App() {
       setMessages((prev) => [
         ...prev,
         {
-          id: "msg-" + Date.now(),
+          id: "msg-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
           sender: nickname,
           text: "💖 发送了浪漫心跳爱心雨！",
           time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
@@ -510,6 +637,7 @@ export default function App() {
               role={role}
               nickname={nickname}
               avatar={avatar}
+              partnerParticipant={partnerParticipant}
               isPartnerOnline={isPartnerOnline}
               connectionState={connectionState}
               onOpenMixer={() => setIsMixerOpen(true)}
@@ -529,6 +657,8 @@ export default function App() {
                 role={role}
                 nickname={nickname}
                 avatar={avatar}
+                partnerParticipant={partnerParticipant}
+                isPartnerOnline={isPartnerOnline}
                 isSimulationMode={isSimulationMode}
                 localCameraStream={localCameraStream}
                 localScreenStream={localScreenStream}
@@ -553,6 +683,7 @@ export default function App() {
                 onSendMessage={handleSendMessage}
                 onLeaveRoom={handleLeaveRoom}
                 onRestartCamera={handleRestartCamera}
+                onOpenScreenShareOptions={() => setIsScreenShareOptionsOpen(true)}
               />
 
               {/* Subtitles & Side Chat Panel */}
@@ -571,6 +702,15 @@ export default function App() {
       </div>
 
       {/* Modals */}
+      <ScreenShareOptionsModal
+        isOpen={isScreenShareOptionsOpen}
+        onClose={() => setIsScreenShareOptionsOpen(false)}
+        onStartNativeScreenShare={handleStartNativeScreenShare}
+        onSelectLocalVideo={handleSelectLocalVideo}
+        onStartDemoCinemaStream={handleStartDemoCinemaStream}
+        errorMessage={screenShareError}
+      />
+
       <AudioMixerPanel
         isOpen={isMixerOpen}
         onClose={() => setIsMixerOpen(false)}

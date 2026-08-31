@@ -112,3 +112,144 @@ export function createVirtualCameraStream(
     },
   };
 }
+
+/**
+ * Creates a high-fidelity animated romantic cinema video + audio stream.
+ * Perfect for demoing the synced watch-together cinema, audio mixing,
+ * and PiP video functionality across all devices (even in restricted iframes or mobile).
+ */
+export function createRomanticCinemaStream(): { stream: MediaStream; stop: () => void } {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1280;
+  canvas.height = 720;
+  const ctx = canvas.getContext("2d")!;
+
+  let animationFrameId: number;
+  let t = 0;
+
+  // Create subtle audio oscillator for ambient background sound
+  let audioCtx: AudioContext | null = null;
+  let audioDest: MediaStreamAudioDestinationNode | null = null;
+  let osc: OscillatorNode | null = null;
+  let gain: GainNode | null = null;
+
+  try {
+    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    if (AudioContextClass) {
+      audioCtx = new AudioContextClass();
+      audioDest = audioCtx.createMediaStreamDestination();
+      osc = audioCtx.createOscillator();
+      gain = audioCtx.createGain();
+
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(220, audioCtx.currentTime); // A3 warm tone
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+
+      osc.connect(gain);
+      gain.connect(audioDest);
+      osc.start();
+    }
+  } catch (e) {
+    console.warn("AudioContext init for cinema stream skipped:", e);
+  }
+
+  const quotes = [
+    "「与你共赏的每一个星夜，都是漫长岁月里最温柔的奇迹」",
+    "「在这个世界上，唯有爱与电影不可辜负」",
+    "「跨越山海，与你同频心跳」",
+    "「你是我永远想要暂停并无限回放的甜蜜画面」",
+  ];
+  let quoteIndex = 0;
+
+  const render = () => {
+    t += 0.025;
+    const w = canvas.width;
+    const h = canvas.height;
+
+    // Cinematic deep night gradient
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, "#080b14");
+    grad.addColorStop(0.4, "#180d28");
+    grad.addColorStop(0.8, "#1a0b1c");
+    grad.addColorStop(1, "#07080f");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Starry sparkles
+    for (let i = 0; i < 40; i++) {
+      const sx = (Math.sin(i * 123.45 + t * 0.1) * 0.5 + 0.5) * w;
+      const sy = (Math.cos(i * 678.9 + t * 0.12) * 0.5 + 0.5) * (h * 0.7);
+      const sr = 1 + Math.abs(Math.sin(t * 2 + i)) * 2;
+      ctx.fillStyle = `rgba(254, 205, 211, ${0.4 + Math.sin(t * 3 + i) * 0.4})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Glowing cinema stage horizon
+    const glowY = h * 0.75;
+    const radG = ctx.createRadialGradient(w / 2, glowY, 50, w / 2, glowY, w * 0.6);
+    radG.addColorStop(0, "rgba(244, 63, 94, 0.35)");
+    radG.addColorStop(0.5, "rgba(168, 85, 247, 0.15)");
+    radG.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = radG;
+    ctx.fillRect(0, 0, w, h);
+
+    // Audio spectrum waves
+    ctx.strokeStyle = "rgba(251, 113, 133, 0.8)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let x = 0; x < w; x += 12) {
+      const wave = Math.sin(x * 0.015 + t * 2) * 35 + Math.cos(x * 0.03 - t) * 20;
+      const y = glowY + wave * Math.sin((x / w) * Math.PI);
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Film Frame Header & Title
+    ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
+    ctx.font = "bold 32px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("🍿 REMIX 浪漫双人影院 · 4K 示例同频视讯", w / 2, h * 0.32);
+
+    // Dynamic Film Subtitle Line
+    if (Math.floor(t * 0.2) !== quoteIndex) {
+      quoteIndex = Math.floor(t * 0.2) % quotes.length;
+    }
+    ctx.fillStyle = "#fda4af";
+    ctx.font = "20px -apple-system, sans-serif";
+    ctx.fillText(quotes[quoteIndex], w / 2, h * 0.42);
+
+    // Bottom Cinema Info Bar
+    ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
+    ctx.font = "14px -apple-system, sans-serif";
+    ctx.fillText("🎧 双轨音频混音已开启 · 画中画机位已联动 · 支持随时切换为真实电脑录屏或本地视频", w / 2, h * 0.88);
+
+    animationFrameId = requestAnimationFrame(render);
+  };
+
+  render();
+
+  const canvasStream = canvas.captureStream(30);
+  const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+
+  if (audioDest) {
+    tracks.push(...audioDest.stream.getAudioTracks());
+  }
+
+  const stream = new MediaStream(tracks);
+
+  return {
+    stream,
+    stop: () => {
+      cancelAnimationFrame(animationFrameId);
+      if (osc) {
+        try { osc.stop(); } catch (e) {}
+      }
+      if (audioCtx && audioCtx.state !== "closed") {
+        try { audioCtx.close(); } catch (e) {}
+      }
+    },
+  };
+}

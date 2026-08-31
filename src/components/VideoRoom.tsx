@@ -39,6 +39,7 @@ import {
   AudioVolumes,
   EmotionAnalysisResult,
   ContentRecommendation,
+  Participant,
 } from "../types";
 import { AudioMixer } from "../utils/audioMixer";
 import { SpeechSubtitleEngine } from "../utils/speech";
@@ -48,6 +49,8 @@ interface VideoRoomProps {
   role: UserRole;
   nickname: string;
   avatar: string;
+  partnerParticipant?: Participant | null;
+  isPartnerOnline?: boolean;
   isSimulationMode: boolean;
   localCameraStream: MediaStream | null;
   localScreenStream: MediaStream | null;
@@ -72,6 +75,7 @@ interface VideoRoomProps {
   onSendMessage: (text: string) => void;
   onLeaveRoom?: () => void;
   onRestartCamera?: (facingMode?: "user" | "environment") => void;
+  onOpenScreenShareOptions?: () => void;
 }
 
 export const VideoRoom: React.FC<VideoRoomProps> = ({
@@ -79,6 +83,8 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
   role,
   nickname,
   avatar,
+  partnerParticipant,
+  isPartnerOnline = false,
   isSimulationMode,
   localCameraStream,
   localScreenStream,
@@ -103,6 +109,7 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
   onSendMessage,
   onLeaveRoom,
   onRestartCamera,
+  onOpenScreenShareOptions,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMobileToolsOpen, setIsMobileToolsOpen] = useState(false);
@@ -111,6 +118,11 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
   );
   const [simulatedPlayState, setSimulatedPlayState] = useState(true);
   const [countdownNum, setCountdownNum] = useState<number | null>(null);
+
+  const partnerNickname =
+    partnerParticipant?.nickname || (role === "host" ? "甜心伴侣" : "房主宝贝");
+  const partnerAvatar =
+    partnerParticipant?.avatar || (role === "host" ? "🐰" : "🐱");
 
   const [mainStageMode, setMainStageMode] = useState<"dual-video" | "cinema">("dual-video");
   const [isLocalMirrored, setIsLocalMirrored] = useState(true);
@@ -154,13 +166,14 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
     const video = remoteMainVideoRef.current;
     if (video && remoteCameraStream) {
       video.srcObject = remoteCameraStream;
+      video.volume = Math.min(1.0, Math.max(0, volumes.peerVolume));
       video.play().catch((err) => {
         console.warn("Remote camera autoplay restricted, muting to show video frames:", err);
         video.muted = true;
         video.play().catch(() => {});
       });
     }
-  }, [remoteCameraStream, mainStageMode]);
+  }, [remoteCameraStream, volumes.peerVolume, mainStageMode]);
 
   const handleSwitchFacingMode = () => {
     const nextMode = facingMode === "user" ? "environment" : "user";
@@ -181,11 +194,18 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
     let animationFrameId: number;
     let angle = 0;
 
-    const render = () => {
+    const updateCanvasSize = () => {
+      if (!canvas) return;
       canvas.width = canvas.clientWidth || 800;
       canvas.height = canvas.clientHeight || 450;
-      const w = canvas.width;
-      const h = canvas.height;
+    };
+
+    updateCanvasSize();
+    window.addEventListener("resize", updateCanvasSize);
+
+    const render = () => {
+      const w = canvas.width || 800;
+      const h = canvas.height || 450;
 
       // Dark romantic starry sky background
       const grad = ctx.createLinearGradient(0, 0, w, h);
@@ -249,8 +269,11 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
       animationFrameId = requestAnimationFrame(render);
     };
 
-    render();
-    return () => cancelAnimationFrame(animationFrameId);
+    animationFrameId = requestAnimationFrame(render);
+    return () => {
+      window.removeEventListener("resize", updateCanvasSize);
+      cancelAnimationFrame(animationFrameId);
+    };
   }, [activeMainStream, mainStageMode, role]);
 
   const toggleFullscreen = () => {
@@ -295,9 +318,20 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
         {activeMainStream ? (
           /* Active Screen Share Cinema View */
           <video
-            ref={mainVideoRef}
+            ref={(el) => {
+              (mainVideoRef as any).current = el;
+              if (el && activeMainStream && el.srcObject !== activeMainStream) {
+                el.srcObject = activeMainStream;
+                el.muted = localScreenStream ? true : false;
+                el.play().catch(() => {
+                  el.muted = true;
+                  el.play().catch(() => {});
+                });
+              }
+            }}
             autoPlay
             playsInline
+            muted={localScreenStream ? true : false}
             className="w-full h-full object-contain"
           />
         ) : isDualStageActive ? (
@@ -409,26 +443,28 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
                   {!remoteCameraStream && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-purple-950/30 p-6 text-center z-10 select-none">
                       <div className="w-20 h-20 rounded-full bg-purple-500/10 border-2 border-purple-500/30 flex items-center justify-center text-4xl shadow-[0_0_30px_rgba(168,85,247,0.3)] mb-3 animate-pulse">
-                        {role === "host" ? "🐰" : "🐱"}
+                        {partnerAvatar}
                       </div>
                       <h4 className="text-white font-bold text-sm mb-1">
-                        {role === "host" ? "甜心伴侣 🐰" : "房主宝贝 🐱"}
+                        {partnerNickname}
                       </h4>
                       <p className="text-xs text-purple-300/80 mb-3 max-w-[240px]">
-                        正在等待伴侣画面接入... 微信小程序同层渲染 & WebRTC 双向同频中
+                        {isPartnerOnline
+                          ? "伴侣已在线，正在同步视讯画面..."
+                          : "正在等待伴侣画面接入... 微信小程序同层渲染 & WebRTC 双向同频中"}
                       </p>
                       <div className="flex items-center space-x-1.5 bg-purple-500/15 border border-purple-500/30 px-3 py-1.5 rounded-full text-xs text-purple-200">
                         <Heart className="w-3.5 h-3.5 fill-purple-400 text-purple-400 animate-pulse" />
-                        <span>心动电波搜索中</span>
+                        <span>{isPartnerOnline ? "专属机位已就绪" : "心动电波搜索中"}</span>
                       </div>
                     </div>
                   )}
 
                   {/* Top info badge */}
                   <div className="absolute top-3 left-3 flex items-center space-x-2 bg-slate-950/75 backdrop-blur-md px-3 py-1.5 rounded-full border border-white/15 shadow-sm z-20">
-                    <span className="text-sm">{role === "host" ? "🐰" : "🐱"}</span>
+                    <span className="text-sm">{partnerAvatar}</span>
                     <span className="text-xs font-bold text-white truncate max-w-[120px]">
-                      {role === "host" ? "甜心伴侣" : "房主宝贝"}
+                      {partnerNickname}
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 bg-purple-500/30 text-purple-200 rounded font-semibold border border-purple-500/40">
                       伴侣机位
@@ -438,14 +474,14 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
                   {/* Top-right heart connection badge */}
                   <div className="absolute top-3 right-3 flex items-center space-x-1 bg-rose-500/20 text-rose-200 border border-rose-500/30 px-2.5 py-1 rounded-full text-xs font-semibold backdrop-blur-md z-20">
                     <Heart className="w-3.5 h-3.5 fill-rose-400 text-rose-400 animate-pulse" />
-                    <span>心动同频中</span>
+                    <span>{isPartnerOnline ? "心动同频中" : "等待入房"}</span>
                   </div>
 
                   {/* Bottom voice indicator */}
                   <div className="absolute bottom-3 left-3 flex items-center space-x-2 bg-slate-950/75 backdrop-blur-md px-2.5 py-1 rounded-xl border border-white/15 z-20">
                     <span className="flex items-center space-x-1 text-purple-300 text-xs font-semibold">
                       <Volume2 className="w-3.5 h-3.5 text-purple-400 animate-pulse" />
-                      <span>实时连麦中</span>
+                      <span>{isPartnerOnline ? "实时连麦中" : "等待连麦"}</span>
                     </span>
                   </div>
                 </div>
@@ -518,11 +554,11 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
             />
 
             {/* 2. Remote Partner Camera PiP */}
-            {remoteCameraStream && (
+            {(isPartnerOnline || remoteCameraStream || isSimulationMode) && (
               <PiPVideo
                 stream={remoteCameraStream}
-                nickname={role === "host" ? "甜心伴侣" : "房主宝贝"}
-                avatar={role === "host" ? "🐰" : "🐱"}
+                nickname={partnerNickname}
+                avatar={partnerAvatar}
                 isLocal={false}
                 initialPosition={{ x: 16, y: 220 }}
               />
@@ -538,26 +574,42 @@ export const VideoRoom: React.FC<VideoRoomProps> = ({
       >
         {/* Core Media Controls */}
         <div className="flex items-center space-x-1.5 md:space-x-2">
-          {/* Screen Share Toggle */}
-          <button
-            id="toggle-screen-share-btn"
-            onClick={onToggleScreenShare}
-            className={`flex items-center space-x-1.5 px-3 md:px-4 py-2 md:py-2.5 rounded-2xl font-bold text-xs transition-all shadow-lg ${
-              localScreenStream
-                ? "bg-rose-500 text-white shadow-[0_0_20px_rgba(244,63,94,0.5)] border border-white/30 animate-pulse"
-                : "bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 border border-white/15 backdrop-blur-md"
-            }`}
-            title="一键共享屏幕（支持分享系统原声音频）"
-          >
-            {localScreenStream ? (
-              <MonitorOff className="w-4 h-4" />
-            ) : (
-              <Monitor className="w-4 h-4 text-rose-400" />
+          {/* Screen Share Toggle & Options Group */}
+          <div className="flex items-center space-x-0.5">
+            <button
+              id="toggle-screen-share-btn"
+              onClick={onToggleScreenShare}
+              className={`flex items-center space-x-1.5 px-3 md:px-4 py-2 md:py-2.5 rounded-l-2xl font-bold text-xs transition-all shadow-lg ${
+                localScreenStream
+                  ? "bg-rose-500 text-white shadow-[0_0_20px_rgba(244,63,94,0.5)] border border-white/30 animate-pulse"
+                  : "bg-white/[0.08] hover:bg-white/[0.15] text-slate-100 border border-white/15 backdrop-blur-md"
+              }`}
+              title="一键共享屏幕（支持分享系统原声音频）"
+            >
+              {localScreenStream ? (
+                <MonitorOff className="w-4 h-4" />
+              ) : (
+                <Monitor className="w-4 h-4 text-rose-400" />
+              )}
+              <span className="hidden sm:inline">
+                {localScreenStream ? "停止共享" : "共享屏幕"}
+              </span>
+            </button>
+            {onOpenScreenShareOptions && (
+              <button
+                id="open-screen-share-options-btn"
+                onClick={onOpenScreenShareOptions}
+                className={`p-2 md:p-2.5 rounded-r-2xl border-y border-r transition-all backdrop-blur-md text-xs ${
+                  localScreenStream
+                    ? "bg-rose-600 text-white border-white/30 hover:bg-rose-700"
+                    : "bg-white/[0.08] hover:bg-white/[0.15] text-slate-300 hover:text-white border-white/15"
+                }`}
+                title="选择屏幕共享方式（电脑录屏 / 本地视频文件 / 4K浪漫放映厅）"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
             )}
-            <span className="hidden sm:inline">
-              {localScreenStream ? "停止共享" : "共享屏幕"}
-            </span>
-          </button>
+          </div>
 
           {/* Camera Toggle */}
           <button

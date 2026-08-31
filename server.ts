@@ -13,6 +13,11 @@ const PORT = 3000;
 
 app.use(express.json({ limit: "15mb" }));
 
+// Health check endpoint for Cloud Run
+app.get("/api/health", (req, res) => {
+  res.json({ status: "ok" });
+});
+
 // Lazy/Safe initialization of Gemini SDK
 let aiClient: GoogleGenAI | null = null;
 function getAI(): GoogleGenAI {
@@ -138,7 +143,7 @@ io.on("connection", (socket) => {
 
     // Broadcast system message
     const joinMsg = {
-      id: "sys-" + Date.now(),
+      id: "sys-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
       sender: "系统",
       text: `${userNickname} 进入了温馨陪伴空间 💕`,
       time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
@@ -170,6 +175,11 @@ io.on("connection", (socket) => {
       room.activeStreamMeta = { ...room.activeStreamMeta, ...meta };
       socket.to(roomId).emit("stream-meta-update", room.activeStreamMeta);
     }
+  });
+
+  // Relay track-level metadata (explicitly distinguishing camera vs screen tracks)
+  socket.on("stream-tracks-meta", ({ roomId, tracksMeta }) => {
+    socket.to(roomId).emit("stream-tracks-meta", { tracksMeta, from: socket.id });
   });
 
   // Chat message & Sync
@@ -226,7 +236,7 @@ io.on("connection", (socket) => {
         });
 
         const leaveMsg = {
-          id: "sys-" + Date.now(),
+          id: "sys-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
           sender: "系统",
           text: `${leavingUser.nickname} 暂时离开了房间`,
           time: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),

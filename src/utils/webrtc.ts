@@ -6,6 +6,9 @@ export interface WebRTCConfig {
   role: "host" | "viewer";
   nickname: string;
   avatar: string;
+  initialCameraStream?: MediaStream | null;
+  initialScreenStream?: MediaStream | null;
+  initialMixedAudioTrack?: MediaStreamTrack | null;
   onRemoteStream: (stream: MediaStream, type: "screen" | "camera") => void;
   onStreamMetaUpdate: (meta: StreamMetadata) => void;
   onPeerJoined: (participant: Participant) => void;
@@ -16,25 +19,54 @@ export interface WebRTCConfig {
   onConnectionStateChange: (state: RTCPeerConnectionState) => void;
 }
 
+export interface RemoteTracksMeta {
+  cameraTrackId?: string;
+  screenTrackId?: string;
+  audioTrackId?: string;
+  screenShareActive: boolean;
+  cameraActive: boolean;
+}
+
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
     { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun3.l.google.com:19302" },
+    { urls: "stun:stun4.l.google.com:19302" },
   ],
+  iceCandidatePoolSize: 2,
 };
 
 export class WebRTCManager {
   private socket: Socket | null = null;
   private pc: RTCPeerConnection | null = null;
   private config: WebRTCConfig;
+  private polite: boolean;
+  private makingOffer: boolean = false;
+  private ignoreOffer: boolean = false;
+  private isSettingRemoteAnswerPending: boolean = false;
+
   private localCameraStream: MediaStream | null = null;
   private localScreenStream: MediaStream | null = null;
   private mixedAudioTrack: MediaStreamTrack | null = null;
+
+  // Remote streams and tracks
+  private remoteCameraStream: MediaStream | null = null;
+  private remoteScreenStream: MediaStream | null = null;
+  private remoteAudioStream: MediaStream | null = null;
+  private remoteTracksMeta: RemoteTracksMeta | null = null;
+
   private pendingCandidates: RTCIceCandidateInit[] = [];
+  private lastMetaJson: string = "";
 
   constructor(config: WebRTCConfig) {
     this.config = config;
+    // Host is polite to avoid offer glare when peer joins
+    this.polite = config.role === "viewer";
+    if (config.initialCameraStream) this.localCameraStream = config.initialCameraStream;
+    if (config.initialScreenStream) this.localScreenStream = config.initialScreenStream;
+    if (config.initialMixedAudioTrack) this.mixedAudioTrack = config.initialMixedAudioTrack;
   }
 
   public initSocket() {
@@ -52,50 +84,67 @@ export class WebRTCManager {
         nickname: this.config.nickname,
         avatar: this.config.avatar,
       });
+
+      this.broadcastTracksMeta();
     });
 
     this.socket.on("joined-room-success", (data) => {
       console.log("Joined room successfully:", data);
+      if (data.streamMeta) {
+        this.config.onStreamMetaUpdate(data.streamMeta);
+      }
       if (data.otherParticipant) {
         this.config.onPeerJoined(data.otherParticipant);
-        // If host, initiate WebRTC offer
-        if (this.config.role === "host") {
-          this.createOffer();
-        }
+        this.initPeerConnection();
+        this.syncLocalTracksToPeer();
       }
     });
 
     this.socket.on("peer-joined", (data) => {
       console.log("Peer joined room:", data);
       this.config.onPeerJoined(data.participant);
-      // If host, initiate offer when peer joins
-      if (this.config.role === "host") {
-        this.createOffer();
-      }
+      this.initPeerConnection();
+      this.syncLocalTracksToPeer();
+      this.broadcastTracksMeta();
     });
 
     this.socket.on("peer-left", () => {
       console.log("Peer left room");
       this.config.onPeerLeft();
+      this.remoteCameraStream = null;
+      this.remoteScreenStream = null;
+      this.remoteAudioStream = null;
+      this.remoteTracksMeta = null;
       this.closePeerConnection();
     });
 
+    // Perfect Negotiation: Offer
     this.socket.on("offer", async ({ offer }) => {
-      console.log("Received WebRTC offer");
       await this.handleOffer(offer);
     });
 
+    // Perfect Negotiation: Answer
     this.socket.on("answer", async ({ answer }) => {
-      console.log("Received WebRTC answer");
       await this.handleAnswer(answer);
     });
 
+    // ICE Candidate
     this.socket.on("ice-candidate", async ({ candidate }) => {
       await this.handleIceCandidate(candidate);
     });
 
+    // Stream Track Mapping & Meta
+    this.socket.on("stream-tracks-meta", ({ tracksMeta }) => {
+      this.remoteTracksMeta = tracksMeta;
+      this.reclassifyRemoteTracks();
+    });
+
     this.socket.on("stream-meta-update", (meta: StreamMetadata) => {
       this.config.onStreamMetaUpdate(meta);
+      if (!meta.screenShare && this.remoteScreenStream) {
+        this.remoteScreenStream = null;
+        this.config.onRemoteStream(new MediaStream(), "screen");
+      }
     });
 
     this.socket.on("new-message", (msg) => {
@@ -112,7 +161,9 @@ export class WebRTCManager {
   }
 
   private initPeerConnection(): RTCPeerConnection {
-    if (this.pc) return this.pc;
+    if (this.pc && this.pc.signalingState !== "closed") {
+      return this.pc;
+    }
 
     this.pc = new RTCPeerConnection(ICE_SERVERS);
 
@@ -125,157 +176,239 @@ export class WebRTCManager {
       }
     };
 
+    // Standard Perfect Negotiation onnegotiationneeded
     this.pc.onnegotiationneeded = async () => {
-      console.log("WebRTC negotiation needed");
-      if (this.config.role === "host" || this.pc?.signalingState === "stable") {
-        await this.createOffer();
+      if (!this.pc) return;
+      try {
+        if (this.makingOffer || this.pc.signalingState !== "stable") {
+          return;
+        }
+        this.makingOffer = true;
+        const offer = await this.pc.createOffer();
+        if (this.pc.signalingState !== "stable") return;
+        await this.pc.setLocalDescription(offer);
+        this.socket?.emit("offer", {
+          roomId: this.config.roomId,
+          offer: this.pc.localDescription,
+        });
+      } catch (err) {
+        console.warn("Negotiation needed error:", err);
+      } finally {
+        this.makingOffer = false;
       }
     };
 
     this.pc.onconnectionstatechange = () => {
       if (this.pc) {
-        console.log("WebRTC connection state changed:", this.pc.connectionState);
         this.config.onConnectionStateChange(this.pc.connectionState);
       }
     };
 
     this.pc.ontrack = (event) => {
-      console.log("Received remote track:", event.track.kind, event.streams);
-      const stream = event.streams[0] || new MediaStream([event.track]);
+      const track = event.track;
 
-      // Handle unmuting / active events
-      event.track.onunmute = () => {
-        console.log("Remote track unmuted:", event.track.kind);
-        const isScreen = stream.id.includes("screen") || (event.track.label && event.track.label.toLowerCase().includes("screen"));
-        this.config.onRemoteStream(stream, isScreen ? "screen" : "camera");
+      if (track.kind === "audio") {
+        if (!this.remoteAudioStream) {
+          this.remoteAudioStream = new MediaStream([track]);
+        } else {
+          const currentAudio = this.remoteAudioStream.getAudioTracks()[0];
+          if (currentAudio && currentAudio.id !== track.id) {
+            this.remoteAudioStream.removeTrack(currentAudio);
+            this.remoteAudioStream.addTrack(track);
+          }
+        }
+        this.config.onRemoteStream(this.remoteAudioStream, "camera");
+        return;
+      }
+
+      if (track.kind === "video") {
+        this.classifyAndDispatchVideoTrack(track, event.streams[0]);
+      }
+
+      track.onended = () => {
+        this.reclassifyRemoteTracks();
       };
-
-      const isScreen = stream.id.includes("screen") || (event.track.label && event.track.label.toLowerCase().includes("screen"));
-      this.config.onRemoteStream(stream, isScreen ? "screen" : "camera");
+      track.onunmute = () => {
+        if (track.kind === "video") {
+          this.classifyAndDispatchVideoTrack(track, event.streams[0]);
+        }
+      };
     };
-
-    // Attach currently active local tracks
-    this.syncLocalTracksToPeer();
 
     return this.pc;
   }
 
-  public syncLocalTracksToPeer() {
-    if (!this.pc || this.pc.signalingState === "closed") return;
+  private classifyAndDispatchVideoTrack(track: MediaStreamTrack, originalStream?: MediaStream) {
+    const trackId = track.id;
+    const isExplicitScreen =
+      this.remoteTracksMeta?.screenTrackId === trackId ||
+      (this.remoteTracksMeta?.screenShareActive &&
+        this.remoteCameraStream &&
+        this.remoteCameraStream.getVideoTracks().some((t) => t.id !== trackId)) ||
+      (originalStream && originalStream.id.toLowerCase().includes("screen")) ||
+      (track.label && track.label.toLowerCase().includes("screen"));
 
-    try {
-      const currentSenders = this.pc.getSenders();
-      let hasAddedTrack = false;
-
-      // 1. Camera stream tracks
-      if (this.localCameraStream) {
-        this.localCameraStream.getVideoTracks().forEach((track) => {
-          const sender = currentSenders.find((s) => s.track?.id === track.id || (s.track?.kind === "video" && !s.track.label.toLowerCase().includes("screen")));
-          if (sender) {
-            try { sender.replaceTrack(track); } catch (e) {}
-          } else {
-            try {
-              this.pc?.addTrack(track, this.localCameraStream!);
-              hasAddedTrack = true;
-            } catch (e) {}
-          }
-        });
+    if (isExplicitScreen) {
+      if (!this.remoteScreenStream || this.remoteScreenStream.getVideoTracks()[0]?.id !== trackId) {
+        this.remoteScreenStream = new MediaStream([track]);
+        this.config.onRemoteStream(this.remoteScreenStream, "screen");
       }
-
-      // 2. Screen stream tracks
-      if (this.localScreenStream) {
-        this.localScreenStream.getVideoTracks().forEach((track) => {
-          const sender = currentSenders.find((s) => s.track?.id === track.id || (s.track?.label && s.track.label.toLowerCase().includes("screen")));
-          if (sender) {
-            try { sender.replaceTrack(track); } catch (e) {}
-          } else {
-            try {
-              this.pc?.addTrack(track, this.localScreenStream!);
-              hasAddedTrack = true;
-            } catch (e) {}
-          }
-        });
+    } else {
+      if (!this.remoteCameraStream || this.remoteCameraStream.getVideoTracks()[0]?.id !== trackId) {
+        this.remoteCameraStream = new MediaStream([track]);
+        this.config.onRemoteStream(this.remoteCameraStream, "camera");
       }
-
-      // 3. Mixed audio track
-      if (this.mixedAudioTrack) {
-        const audioSender = currentSenders.find((s) => s.track?.kind === "audio");
-        if (audioSender) {
-          try { audioSender.replaceTrack(this.mixedAudioTrack); } catch (e) {}
-        } else {
-          try {
-            const audioStream = new MediaStream([this.mixedAudioTrack]);
-            this.pc?.addTrack(this.mixedAudioTrack, audioStream);
-            hasAddedTrack = true;
-          } catch (e) {}
-        }
-      }
-
-      if (hasAddedTrack && this.pc.signalingState === "stable") {
-        this.createOffer();
-      }
-    } catch (err) {
-      console.warn("Error syncing local tracks:", err);
     }
   }
 
-  public async createOffer() {
+  private reclassifyRemoteTracks() {
+    if (!this.pc) return;
+    const receivers = this.pc.getReceivers();
+    receivers.forEach((receiver) => {
+      const track = receiver.track;
+      if (track && track.kind === "video" && track.readyState === "live") {
+        this.classifyAndDispatchVideoTrack(track);
+      }
+    });
+  }
+
+  public broadcastTracksMeta() {
+    if (!this.socket) return;
+    const cameraTrack = this.localCameraStream?.getVideoTracks()[0];
+    const screenTrack = this.localScreenStream?.getVideoTracks()[0];
+    const audioTrack = this.mixedAudioTrack || this.localCameraStream?.getAudioTracks()[0];
+
+    const tracksMeta: RemoteTracksMeta = {
+      cameraTrackId: cameraTrack?.id,
+      screenTrackId: screenTrack?.id,
+      audioTrackId: audioTrack?.id,
+      screenShareActive: !!this.localScreenStream && this.localScreenStream.getVideoTracks().length > 0,
+      cameraActive: !!this.localCameraStream && this.localCameraStream.getVideoTracks().length > 0,
+    };
+
+    const metaStr = JSON.stringify(tracksMeta);
+    if (metaStr === this.lastMetaJson) return; // Skip redundant broadcasts
+    this.lastMetaJson = metaStr;
+
+    this.socket.emit("stream-tracks-meta", {
+      roomId: this.config.roomId,
+      tracksMeta,
+    });
+  }
+
+  public syncLocalTracksToPeer() {
     const pc = this.initPeerConnection();
-    this.syncLocalTracksToPeer();
+    if (pc.signalingState === "closed") return;
+
     try {
-      const offer = await pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: true,
-      });
-      await pc.setLocalDescription(offer);
-      this.socket?.emit("offer", {
-        roomId: this.config.roomId,
-        offer,
-      });
+      const currentSenders = pc.getSenders();
+
+      // 1. Camera Video Track
+      const camVideoTrack = this.localCameraStream?.getVideoTracks()[0] || null;
+      if (camVideoTrack) {
+        const camSender = currentSenders.find(
+          (s) => s.track?.kind === "video" && s.track.id !== this.localScreenStream?.getVideoTracks()[0]?.id
+        );
+        if (camSender) {
+          camSender.replaceTrack(camVideoTrack).catch(() => {});
+        } else {
+          pc.addTrack(camVideoTrack, this.localCameraStream!);
+        }
+      }
+
+      // 2. Screen Video Track
+      const screenVideoTrack = this.localScreenStream?.getVideoTracks()[0] || null;
+      if (screenVideoTrack) {
+        const screenSender = currentSenders.find((s) => s.track?.id === screenVideoTrack.id);
+        if (!screenSender) {
+          pc.addTrack(screenVideoTrack, this.localScreenStream!);
+        }
+      } else {
+        currentSenders.forEach((sender) => {
+          if (
+            sender.track &&
+            sender.track.kind === "video" &&
+            sender.track.id !== camVideoTrack?.id
+          ) {
+            try {
+              pc.removeTrack(sender);
+            } catch (e) {}
+          }
+        });
+      }
+
+      // 3. Mixed Audio Track
+      const audioTrack = this.mixedAudioTrack || this.localCameraStream?.getAudioTracks()[0] || null;
+      if (audioTrack) {
+        const audioSender = currentSenders.find((s) => s.track?.kind === "audio");
+        if (audioSender) {
+          audioSender.replaceTrack(audioTrack).catch(() => {});
+        } else {
+          const audioStream = new MediaStream([audioTrack]);
+          pc.addTrack(audioTrack, audioStream);
+        }
+      }
+
+      this.broadcastTracksMeta();
     } catch (err) {
-      console.error("Error creating offer:", err);
+      console.warn("Error syncing local tracks to peer:", err);
     }
   }
 
   public async handleOffer(offer: RTCSessionDescriptionInit) {
     const pc = this.initPeerConnection();
-    this.syncLocalTracksToPeer();
     try {
+      const readyForOffer =
+        !this.makingOffer &&
+        (pc.signalingState === "stable" || this.isSettingRemoteAnswerPending);
+      const offerCollision = !readyForOffer;
+
+      this.ignoreOffer = !this.polite && offerCollision;
+      if (this.ignoreOffer) {
+        console.log("Glared offer ignored (impolite peer)");
+        return;
+      }
+
+      this.isSettingRemoteAnswerPending = false;
       await pc.setRemoteDescription(new RTCSessionDescription(offer));
       await this.drainPendingCandidates();
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+
       this.socket?.emit("answer", {
         roomId: this.config.roomId,
-        answer,
+        answer: pc.localDescription,
       });
     } catch (err) {
-      console.error("Error handling offer:", err);
+      console.error("Error handling WebRTC offer:", err);
     }
   }
 
   public async handleAnswer(answer: RTCSessionDescriptionInit) {
     if (!this.pc) return;
     try {
+      this.isSettingRemoteAnswerPending = true;
       await this.pc.setRemoteDescription(new RTCSessionDescription(answer));
+      this.isSettingRemoteAnswerPending = false;
       await this.drainPendingCandidates();
     } catch (err) {
-      console.error("Error handling answer:", err);
+      console.error("Error handling WebRTC answer:", err);
     }
   }
 
   public async handleIceCandidate(candidate: RTCIceCandidateInit) {
     if (!candidate) return;
     if (!this.pc || !this.pc.remoteDescription || !this.pc.remoteDescription.type) {
-      // Queue candidate until remote description is set
       this.pendingCandidates.push(candidate);
       return;
     }
     try {
       await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
     } catch (err) {
-      console.warn("Error adding ice candidate:", err);
+      if (!this.ignoreOffer) {
+        console.warn("Error adding ice candidate:", err);
+      }
     }
   }
 
@@ -287,7 +420,7 @@ export class WebRTCManager {
       try {
         await this.pc.addIceCandidate(new RTCIceCandidate(cand));
       } catch (err) {
-        console.warn("Error adding queued ice candidate:", err);
+        console.warn("Error draining ice candidate:", err);
       }
     }
   }
@@ -355,7 +488,5 @@ export class WebRTCManager {
       } catch (e) {}
       this.socket = null;
     }
-    this.localCameraStream?.getTracks().forEach((t) => t.stop());
-    this.localScreenStream?.getTracks().forEach((t) => t.stop());
   }
 }

@@ -250,11 +250,11 @@ export const ChatAndSubtitles: React.FC<ChatAndSubtitlesProps> = ({
             </div>
           )}
 
-          {messages.map((msg) => {
+          {messages.map((msg, idx) => {
             const isSystem = msg.type === "system";
             return (
               <div
-                key={msg.id}
+                key={msg.id ? `${msg.id}-${idx}` : `msg-${idx}`}
                 className={`flex flex-col ${
                   isSystem
                     ? "items-center my-1.5"

@@ -15,13 +15,14 @@ import {
   X,
   LogOut,
 } from "lucide-react";
-import { UserRole } from "../types";
+import { UserRole, Participant } from "../types";
 
 interface NavbarProps {
   roomId: string;
   role: UserRole;
   nickname: string;
   avatar: string;
+  partnerParticipant?: Participant | null;
   isPartnerOnline: boolean;
   connectionState: string;
   onOpenMixer: () => void;
@@ -38,6 +39,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   role,
   nickname,
   avatar,
+  partnerParticipant,
   isPartnerOnline,
   connectionState,
   onOpenMixer,
@@ -97,7 +99,9 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             />
             <span className="text-slate-200 text-[10px] md:text-xs font-medium">
-              {isPartnerOnline ? "伴侣在线" : "等待TA"}
+              {isPartnerOnline
+                ? `${partnerParticipant?.avatar || "🐰"} ${partnerParticipant?.nickname || "伴侣已在线"}`
+                : "等待TA入房"}
             </span>
           </div>
         </div>
